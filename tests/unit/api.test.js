@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockFetch, jsonResponse } from './fetch-mock.js';
-import { FOOD_SEARCH, SHOPPING_LIST_DETAIL } from '../fixtures/data.js';
+import { FOOD_SEARCH, SHOPPING_LIST_DETAIL, RECIPE_SEARCH } from '../fixtures/data.js';
 
-let api, searchAndSortFoods, findOrCreateFood, fetchListItems, accessToken;
+let api, searchAndSortFoods, findOrCreateFood, findRecipeByName, fetchListItems, accessToken;
 
 beforeEach(async () => {
   vi.resetModules();
@@ -14,6 +14,7 @@ beforeEach(async () => {
   api = apiModule.api;
   searchAndSortFoods = apiModule.searchAndSortFoods;
   findOrCreateFood = apiModule.findOrCreateFood;
+  findRecipeByName = apiModule.findRecipeByName;
   fetchListItems = apiModule.fetchListItems;
 });
 
@@ -71,6 +72,30 @@ describe('searchAndSortFoods()', () => {
     mockFetch(() => jsonResponse({ items: [] }));
     const results = await searchAndSortFoods('xyz');
     expect(results).toEqual([]);
+  });
+});
+
+describe('findRecipeByName()', () => {
+  it('returns exact match', async () => {
+    mockFetch(() => jsonResponse(RECIPE_SEARCH));
+    const result = await findRecipeByName('Grilled Chicken');
+    expect(result.slug).toBe('grilled-chicken');
+  });
+
+  it('matches case-insensitively and ignores surrounding whitespace', async () => {
+    mockFetch(() => jsonResponse(RECIPE_SEARCH));
+    const result = await findRecipeByName('  grilled CHICKEN ');
+    expect(result.slug).toBe('grilled-chicken');
+  });
+
+  it('does not match on prefix only', async () => {
+    mockFetch(() => jsonResponse(RECIPE_SEARCH));
+    expect(await findRecipeByName('Chicken')).toBeNull();
+  });
+
+  it('returns null when search is empty', async () => {
+    mockFetch(() => jsonResponse({ items: [] }));
+    expect(await findRecipeByName('Tacos')).toBeNull();
   });
 });
 

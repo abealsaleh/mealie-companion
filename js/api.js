@@ -63,11 +63,20 @@ export async function searchAndSortFoods(query, limit = 8) {
   return foods.slice(0, limit);
 }
 
+function findExactByName(items, name) {
+  const q = name.trim().toLowerCase();
+  return items.find(i => i.name.trim().toLowerCase() === q) || null;
+}
+
+export async function findRecipeByName(name) {
+  const data = await api(`/recipes?search=${encodeURIComponent(name)}&perPage=20&page=1`);
+  return findExactByName(data.items || [], name);
+}
+
 export async function findOrCreateFood(name, labelId = null) {
   try {
     const data = await api(`/foods?search=${encodeURIComponent(name)}&perPage=20&page=1`);
-    const foods = data.items || [];
-    const exact = foods.find(f => f.name.toLowerCase() === name.toLowerCase());
+    const exact = findExactByName(data.items || [], name);
     if (exact) return exact;
     const body = { name };
     if (labelId) body.labelId = labelId;

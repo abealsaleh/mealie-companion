@@ -1,7 +1,7 @@
 import { html, useState, useEffect, useRef, useCallback } from '../lib.js';
 import { PLAN_DAYS, MEAL_ORDER, MEAL_ICONS, DAY_NAMES, MONTH_SHORT } from '../constants.js';
 import { formatDateParam, getPlanRange, getRangeLabel, isUrl, esc, getDefaultMealPlanDate } from '../utils.js';
-import { api } from '../api.js';
+import { api, findRecipeByName } from '../api.js';
 import { activeListId, mealPlanEntries } from '../signals.js';
 import { toast } from './Toast.js';
 import { Icon } from './Icon.js';
@@ -94,6 +94,7 @@ export function MealPlan({ onOpenIngredients, active }) {
 
   const onMpInput = () => {
     const val = inputRef.current?.value.trim() || '';
+    setSelectedSlug(null);
     if (isUrl(val)) { ac.close(); return; }
     ac.search(val);
   };
@@ -116,10 +117,16 @@ export function MealPlan({ onOpenIngredients, active }) {
         slug = selectedSlug;
         setSelectedSlug(null);
       } else {
-        setLoadingMsg('Creating recipe...');
-        const result = await api('/recipes', { method: 'POST', body: { name: val } });
-        slug = typeof result === 'string' ? result : result.slug || result;
-        newlyCreated = true;
+        setLoadingMsg('Finding recipe...');
+        const existing = await findRecipeByName(val);
+        if (existing) {
+          slug = existing.slug;
+        } else {
+          setLoadingMsg('Creating recipe...');
+          const result = await api('/recipes', { method: 'POST', body: { name: val } });
+          slug = typeof result === 'string' ? result : result.slug || result;
+          newlyCreated = true;
+        }
       }
       if (typeof slug === 'string') slug = slug.replace(/^"|"$/g, '');
       const recipe = await api(`/recipes/${slug}`);

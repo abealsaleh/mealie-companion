@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { mockAuthenticatedApp } from './helpers.js';
-import { MEAL_PLAN_ENTRIES, RECIPE_SEARCH } from '../fixtures/data.js';
+import { MEAL_PLAN_ENTRIES, RECIPE_SEARCH, RECIPE_DETAIL } from '../fixtures/data.js';
 
 test.describe('Meal Plan', () => {
   test.beforeEach(async ({ page }) => {
@@ -38,6 +38,53 @@ test.describe('Meal Plan', () => {
 
     // Input should be populated with the recipe name
     await expect(page.locator('#mp-input')).toHaveValue('Grilled Chicken');
+  });
+
+  test('submitting an existing recipe name without selecting it reuses the recipe (regression: #20)', async ({ page }) => {
+    const recipePosts = [];
+    let mealPlanBody = null;
+    await page.route('**/api/recipes', (route, request) => {
+      if (request.method() === 'POST') recipePosts.push(request.postDataJSON());
+      route.fulfill({ json: 'new-recipe' });
+    });
+    await page.route('**/api/households/mealplans', (route, request) => {
+      if (request.method() === 'POST') {
+        mealPlanBody = request.postDataJSON();
+        return route.fulfill({ json: { id: 999 } });
+      }
+      route.fallback();
+    });
+
+    await page.click('#mp-fab');
+    await page.fill('#mp-input', 'grilled chicken');
+    await expect(page.locator('#mp-search-results')).toBeVisible();
+    await page.click('#mp-submit');
+
+    await expect.poll(() => mealPlanBody).not.toBeNull();
+    expect(recipePosts).toEqual([]);
+    expect(mealPlanBody.recipeId).toBe(RECIPE_DETAIL.id);
+  });
+
+  test('editing the input after selecting a result discards the stale selection', async ({ page }) => {
+    const recipePosts = [];
+    await page.route('**/api/recipes?*', (route, request) => {
+      const q = new URL(request.url()).searchParams.get('search');
+      route.fulfill({ json: q === 'chicken' ? RECIPE_SEARCH : { items: [] } });
+    });
+    await page.route('**/api/recipes', (route, request) => {
+      if (request.method() === 'POST') recipePosts.push(request.postDataJSON());
+      route.fulfill({ json: RECIPE_DETAIL.slug });
+    });
+
+    await page.click('#mp-fab');
+    await page.fill('#mp-input', 'chicken');
+    await page.click('#mp-search-results .item:first-child');
+    await expect(page.locator('#mp-input')).toHaveValue('Grilled Chicken');
+    await page.fill('#mp-input', 'Tacos');
+    await page.click('#mp-submit');
+
+    await expect.poll(() => recipePosts.length).toBe(1);
+    expect(recipePosts[0].name).toBe('Tacos');
   });
 
   test('scroll containers have constrained height within viewport (regression: #app must be flex container)', async ({ page }) => {
