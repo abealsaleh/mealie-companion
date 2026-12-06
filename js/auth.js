@@ -21,6 +21,7 @@ function clearToken() {
 export async function tryRefreshToken() {
   try {
     const resp = await fetch('/api/auth/refresh', {
+      method: 'POST',
       headers: { 'Authorization': 'Bearer ' + accessToken.value },
     });
     if (!resp.ok) return false;
