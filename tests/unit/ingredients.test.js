@@ -1,10 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { RECIPE_DETAIL, SHOPPING_LIST_DETAIL } from '../fixtures/data.js';
+import { RECIPE_DETAIL, SHOPPING_LIST_DETAIL, makeIng } from '../fixtures/data.js';
 import { ingredientDisplayText, ingLinkBadge, partitionIngredientsForList, findMatchingItem, shoppingQty, mergeIntoItem } from '../../js/utils.js';
-
-function makeIng(overrides = {}) {
-  return { qty: null, unitName: '', name: '', ingNote: '', foodId: '', labelName: '', ...overrides };
-}
 
 describe('ingredientDisplayText()', () => {
   it('shows qty + unit + name', () => {

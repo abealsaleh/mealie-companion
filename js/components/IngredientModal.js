@@ -1,7 +1,7 @@
 import { html, useState, useEffect, useRef, useCallback } from '../lib.js';
-import { api, searchAndSortFoods, findOrCreateFood, fetchListItems } from '../api.js';
+import { api, searchAndSortFoods, findOrCreateFood, fetchListItems, addIngredientsToList } from '../api.js';
 import { loadedIngredients, ingredientChecked, ingredientEditing, ingredientSlug, allUnits, activeListId, activeListItems, listAddPendingId } from '../signals.js';
-import { ingredientDisplayText, ingLinkBadge, esc, generateUUID, updateSignalArray, partitionIngredientsForList, isBuyable, shoppingQty, mergeIntoItem } from '../utils.js';
+import { ingredientDisplayText, ingLinkBadge, esc, generateUUID, updateSignalArray, partitionIngredientsForList, shoppingQty, mergeIntoItem } from '../utils.js';
 import { toast } from './Toast.js';
 import { Icon } from './Icon.js';
 import { Modal } from './Modal.js';
@@ -188,7 +188,8 @@ export function IngredientModal() {
 
   const addCheckedIngredientsToList = () => {
     setVisible(false);
-    saveIngredientsToRecipe();
+    // Item writes wait for this: concurrent writes overload Mealie's SQLite connection pool
+    const recipeSaved = saveIngredientsToRecipe();
     // Snapshot checked items before signals change
     const items = ings.filter((ing, i) => checked[i] && !ing.isTitle && ing.name);
     if (items.length === 0) return;
@@ -225,55 +226,11 @@ export function IngredientModal() {
       listAddPendingId.value = listId;
       (async () => {
         try {
-          // Resolve missing foodIds in parallel (deduplicated by name)
-          const foodMap = {};
-          const needFood = items.filter(i => !i.foodId);
-          if (needFood.length) {
-            const uniqueNames = [...new Set(needFood.map(i => i.name.toLowerCase()))];
-            const resolved = await Promise.allSettled(
-              uniqueNames.map(async (name) => {
-                const food = await findOrCreateFood(name);
-                return { name, id: food?.id || null };
-              })
-            );
-            for (const r of resolved) {
-              if (r.status === 'fulfilled' && r.value.id) foodMap[r.value.name] = r.value.id;
-            }
-          }
-
-          // Build resolvedItems with filled-in foodIds
-          const resolvedItems = items.map(ing => ({
-            ...ing,
-            foodId: ing.foodId || foodMap[ing.name.toLowerCase()] || '',
-          }));
-
-          // Partition against the pre-optimistic snapshot, or the picked list's items if it isn't loaded.
+          await recipeSaved;
+          // Merge against the pre-optimistic snapshot, or the picked list's items if it isn't loaded.
           // If that fetch fails, fall back to creating everything rather than dropping the add.
           const targetItems = isActiveList ? currentListItems : await fetchListItems(listId).catch(() => []);
-          const { toCreate, toUpdate } = partitionIngredientsForList(resolvedItems, targetItems);
-
-          // POST new items
-          const createResults = await Promise.allSettled(toCreate.map(async (ing) => {
-            const body = { shoppingListId: listId, checked: false };
-            if (ing.foodId) body.foodId = ing.foodId;
-            else body.note = ing.name;
-            if (isBuyable(ing)) {
-              body.quantity = shoppingQty(ing);
-              body.unitId = ing.unitId;
-            }
-            if (ing.ingNote) body.note = ing.ingNote;
-            return api('/households/shopping/items', { method: 'POST', body });
-          }));
-
-          // PUT existing items: increment quantity, or uncheck and reset if checked off
-          const updateResults = await Promise.allSettled(toUpdate.map(async ({ ing, existing }) => {
-            return api(`/households/shopping/items/${existing.id}`, {
-              method: 'PUT',
-              body: mergeIntoItem(existing, shoppingQty(ing)),
-            });
-          }));
-
-          const failedCount = [...createResults, ...updateResults].filter(r => r.status === 'rejected').length;
+          const failedCount = await addIngredientsToList(listId, items, targetItems);
           if (failedCount > 0) toast(`${failedCount} item${failedCount !== 1 ? 's' : ''} failed to add`);
         } finally {
           listAddPendingId.value = null;

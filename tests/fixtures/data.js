@@ -267,3 +267,8 @@ export const FOOD_SEARCH = {
     { id: 'food-13', name: 'Sun-dried Tomato', label: null, labelId: null },
   ],
 };
+
+// A parsed ingredient as the ingredient modal holds it
+export function makeIng(overrides = {}) {
+  return { qty: null, unitName: '', name: '', ingNote: '', foodId: '', labelName: '', ...overrides };
+}

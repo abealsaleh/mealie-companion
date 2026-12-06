@@ -60,9 +60,9 @@ export async function mockAuthenticatedApp(page) {
     route.fulfill({ json: FOOD_SEARCH });
   });
 
-  await page.route('**/api/households/shopping/items*', (route, request) => {
+  await page.route('**/api/households/shopping/items**', (route, request) => {
     if (request.method() === 'POST') {
-      return route.fulfill({ json: { id: 'new-item' } });
+      return route.fulfill({ status: 201, json: { createdItems: [], updatedItems: [], deletedItems: [] } });
     }
     if (request.method() === 'PUT') {
       return route.fulfill({ json: {} });
@@ -76,6 +76,28 @@ export async function mockAuthenticatedApp(page) {
   await page.route('**/api/auth/refresh', (route) => {
     route.fulfill({ json: AUTH_TOKEN });
   });
+}
+
+/**
+ * Record shopping-item writes from the ingredient modal's bulk endpoints.
+ * `creates` holds every created item body; `updates` maps item id -> PUT body.
+ * `requests` counts write requests, to check items go out in bulk rather than one per item.
+ */
+export async function captureItemWrites(page) {
+  const writes = { creates: [], updates: {}, requests: 0 };
+  await page.route('**/api/households/shopping/items**', (route, request) => {
+    const method = request.method();
+    if (method === 'POST' || method === 'PUT') {
+      writes.requests++;
+      const body = request.postDataJSON();
+      for (const item of [].concat(body)) {
+        if (method === 'POST') writes.creates.push(item);
+        else writes.updates[item.id ?? request.url().split('/').pop()] = item;
+      }
+    }
+    route.fallback();
+  });
+  return writes;
 }
 
 /**

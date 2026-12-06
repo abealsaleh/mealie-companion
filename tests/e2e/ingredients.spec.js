@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { mockAuthenticatedApp } from './helpers.js';
+import { mockAuthenticatedApp, captureItemWrites } from './helpers.js';
 import { RECIPE_DETAIL, SHOPPING_LISTS, SHOPPING_LIST_DETAIL } from '../fixtures/data.js';
 
 test.describe('Ingredients', () => {
@@ -45,14 +45,7 @@ test.describe('Ingredients', () => {
   });
 
   test('add ingredients to shopping list', async ({ page }) => {
-    let postCalls = 0;
-    await page.route('**/api/households/shopping/items*', (route, request) => {
-      if (request.method() === 'POST') {
-        postCalls++;
-        return route.fulfill({ json: { id: `new-${postCalls}` } });
-      }
-      route.fallback();
-    });
+    const writes = await captureItemWrites(page);
 
     await page.click(`[data-action="open-ingredients"][data-slug="${RECIPE_DETAIL.slug}"]`);
     await expect(page.locator('.ingredient-item')).toHaveCount(
@@ -71,9 +64,33 @@ test.describe('Ingredients', () => {
     // Optimistic toast appears immediately before API calls finish
     await expect(page.locator('.toast')).toContainText(/Added \d+ ingredient/);
 
-    // Background POSTs still fire
-    await page.waitForTimeout(500);
-    expect(postCalls).toBeGreaterThan(0);
+    // Background writes still fire
+    await expect.poll(() => writes.creates.length).toBeGreaterThan(0);
+  });
+
+  test('item writes wait for the recipe save and go out in bulk (regression: QueuePool 500s)', async ({ page }) => {
+    let releasePatch;
+    const patchGate = new Promise(r => { releasePatch = r; });
+    await page.route(`**/api/recipes/${RECIPE_DETAIL.slug}`, async (route, request) => {
+      if (request.method() !== 'PATCH') return route.fallback();
+      await patchGate;
+      route.fulfill({ json: RECIPE_DETAIL });
+    });
+    const writes = await captureItemWrites(page);
+
+    await page.click(`[data-action="open-ingredients"][data-slug="${RECIPE_DETAIL.slug}"]`);
+    await expect(page.locator('.ingredient-item')).toHaveCount(RECIPE_DETAIL.recipeIngredient.length);
+    await page.click('#ingredient-add-btn');
+    await page.click(`[data-action="pick-list"][data-list-id="${SHOPPING_LIST_DETAIL.id}"]`);
+
+    await page.waitForTimeout(300);
+    expect(writes.requests).toBe(0);
+
+    releasePatch();
+    await expect.poll(() => writes.creates.length + Object.keys(writes.updates).length)
+      .toBe(RECIPE_DETAIL.recipeIngredient.length);
+    // One create-bulk plus one bulk update, not one request per ingredient
+    expect(writes.requests).toBe(2);
   });
 
   test('non-buyable units default to quantity 1 in optimistic UI (issue #17)', async ({ page }) => {
@@ -83,13 +100,6 @@ test.describe('Ingredients', () => {
       if (request.method() === 'GET' && refreshBlocked) {
         // Hold the refresh call to freeze optimistic state
         return new Promise(() => {}); // Never resolve
-      }
-      route.fallback();
-    });
-
-    await page.route('**/api/households/shopping/items*', (route, request) => {
-      if (request.method() === 'POST') {
-        return route.fulfill({ json: { id: `new-${Date.now()}` } });
       }
       route.fallback();
     });
@@ -142,14 +152,7 @@ test.describe('Ingredients', () => {
   });
 
   test('re-adding a checked item unchecks it and resets quantity (regression: issue #19)', async ({ page }) => {
-    const putBodies = {};
-    await page.route('**/api/households/shopping/items/*', (route, request) => {
-      if (request.method() === 'PUT') {
-        putBodies[request.url().split('/').pop()] = request.postDataJSON();
-        return route.fulfill({ json: {} });
-      }
-      route.fallback();
-    });
+    const writes = await captureItemWrites(page);
 
     // Load the active list so its items (incl. checked Milk, item-3) are known
     await page.click('nav button:has-text("Shopping")');
@@ -165,9 +168,9 @@ test.describe('Ingredients', () => {
     }
 
     // Milk (500 gram, non-buyable) requests quantity 1: replaces, not adds to, the old count
-    await expect.poll(() => putBodies['item-3']).toBeTruthy();
-    expect(putBodies['item-3'].checked).toBe(false);
-    expect(putBodies['item-3'].quantity).toBe(1);
+    await expect.poll(() => writes.updates['item-3']).toBeTruthy();
+    expect(writes.updates['item-3'].checked).toBe(false);
+    expect(writes.updates['item-3'].quantity).toBe(1);
   });
 
   test('adding to a non-active list merges with that list\'s items (regression: issue #19)', async ({ page }) => {
@@ -179,25 +182,19 @@ test.describe('Ingredients', () => {
         { ...milk, id: 'other-milk' },
       ] } });
     });
-    const putBodies = {};
-    const postBodies = [];
-    await page.route('**/api/households/shopping/items**', (route, request) => {
-      if (request.method() === 'PUT') putBodies[request.url().split('/').pop()] = request.postDataJSON();
-      if (request.method() === 'POST') postBodies.push(request.postDataJSON());
-      route.fallback();
-    });
+    const writes = await captureItemWrites(page);
 
     await page.click(`[data-action="open-ingredients"][data-slug="${RECIPE_DETAIL.slug}"]`);
     await expect(page.locator('.ingredient-item')).toHaveCount(RECIPE_DETAIL.recipeIngredient.length);
     await page.click('#ingredient-add-btn');
     await page.click(`[data-action="pick-list"][data-list-id="${otherList.id}"]`);
 
-    await expect.poll(() => Object.keys(putBodies).sort()).toEqual(['other-chicken', 'other-milk']);
-    expect(putBodies['other-chicken'].quantity).toBe(chicken.quantity + 1);
-    expect(putBodies['other-milk']).toMatchObject({ checked: false, quantity: 1 });
+    await expect.poll(() => Object.keys(writes.updates).sort()).toEqual(['other-chicken', 'other-milk']);
+    expect(writes.updates['other-chicken'].quantity).toBe(chicken.quantity + 1);
+    expect(writes.updates['other-milk']).toMatchObject({ checked: false, quantity: 1 });
     // Only the unmatched ingredients (olive oil, salt) are created, on the picked list
-    await expect.poll(() => postBodies.length).toBe(2);
-    expect(postBodies.every(b => b.shoppingListId === otherList.id)).toBe(true);
+    await expect.poll(() => writes.creates.length).toBe(2);
+    expect(writes.creates.every(b => b.shoppingListId === otherList.id)).toBe(true);
   });
 
   test.describe('while an add is still saving', () => {

@@ -1,4 +1,5 @@
 import { accessToken } from './signals.js';
+import { partitionIngredientsForList, isBuyable, shoppingQty, mergeIntoItem } from './utils.js';
 
 // Callbacks set by main.js to break circular deps
 let _tryRefresh = null;
@@ -68,15 +69,19 @@ function findExactByName(items, name) {
   return items.find(i => i.name.trim().toLowerCase() === q) || null;
 }
 
-export async function findRecipeByName(name) {
-  const data = await api(`/recipes?search=${encodeURIComponent(name)}&perPage=20&page=1`);
+// perPage=-1: on SQLite, Mealie returns search hits unordered, so a capped page can miss the exact match
+async function searchExact(resource, name) {
+  const data = await api(`/${resource}?search=${encodeURIComponent(name)}&perPage=-1`);
   return findExactByName(data.items || [], name);
+}
+
+export function findRecipeByName(name) {
+  return searchExact('recipes', name);
 }
 
 export async function findOrCreateFood(name, labelId = null) {
   try {
-    const data = await api(`/foods?search=${encodeURIComponent(name)}&perPage=20&page=1`);
-    const exact = findExactByName(data.items || [], name);
+    const exact = await searchExact('foods', name);
     if (exact) return exact;
     const body = { name };
     if (labelId) body.labelId = labelId;
@@ -84,4 +89,47 @@ export async function findOrCreateFood(name, labelId = null) {
   } catch (e) {
     return null;
   }
+}
+
+function itemCreateBody(listId, ing) {
+  const body = { shoppingListId: listId, checked: false };
+  if (ing.foodId) body.foodId = ing.foodId;
+  else body.note = ing.name;
+  if (isBuyable(ing)) {
+    body.quantity = shoppingQty(ing);
+    body.unitId = ing.unitId;
+  }
+  if (ing.ingNote) body.note = ing.ingNote;
+  return body;
+}
+
+// Sends bodies as one bulk request; returns how many items failed
+async function sendBulk(path, method, bodies) {
+  if (!bodies.length) return 0;
+  try {
+    await api(path, { method, body: bodies });
+    return 0;
+  } catch {
+    return bodies.length;
+  }
+}
+
+// Adds recipe ingredients to a list, merging with existingItems. Requests go out one at a time,
+// with bulk endpoints: parallel writes exhaust Mealie's DB connection pool on SQLite (HTTP 500s).
+// Returns the number of items that failed.
+export async function addIngredientsToList(listId, items, existingItems) {
+  const foodIds = {};
+  const missing = [...new Set(items.filter(i => !i.foodId).map(i => i.name.toLowerCase()))];
+  for (const name of missing) {
+    const food = await findOrCreateFood(name);
+    if (food?.id) foodIds[name] = food.id;
+  }
+  const resolved = items.map(ing => ({ ...ing, foodId: ing.foodId || foodIds[ing.name.toLowerCase()] || '' }));
+
+  const { toCreate, toUpdate } = partitionIngredientsForList(resolved, existingItems);
+  const createFailed = await sendBulk('/households/shopping/items/create-bulk', 'POST',
+    toCreate.map(ing => itemCreateBody(listId, ing)));
+  const updateFailed = await sendBulk('/households/shopping/items', 'PUT',
+    toUpdate.map(({ ing, existing }) => mergeIntoItem(existing, shoppingQty(ing))));
+  return createFailed + updateFailed;
 }
