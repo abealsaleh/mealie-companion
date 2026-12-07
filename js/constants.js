@@ -19,3 +19,9 @@ export const SK = {
   CACHE_UNITS: 'mealie_cache_units',
   CACHE_MEAL_PLAN: 'mealie_cache_meal_plan',
 };
+
+// Mealie's DB pool is 15 connections shared by every client (this app, Mealie's UI, the MagicMirror),
+// and one write can hold 2-3 of them. Exhausting it freezes Mealie and fails requests with 500s.
+export const MAX_CONCURRENT_WRITES = 3;
+export const RETRY_STATUSES = new Set([500, 502, 503, 504]);
+export const RETRY_DELAYS_MS = [1000, 2000, 4000];

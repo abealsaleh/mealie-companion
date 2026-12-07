@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mockFetch, jsonResponse } from './fetch-mock.js';
+import { mockFetch, jsonResponse, withFakeTimers, mockFetchConcurrency } from './fetch-mock.js';
+import { MAX_CONCURRENT_WRITES, RETRY_DELAYS_MS } from '../../js/constants.js';
 import { FOOD_SEARCH, SHOPPING_LIST_DETAIL, RECIPE_SEARCH, makeIng } from '../fixtures/data.js';
 
 let api, searchAndSortFoods, findOrCreateFood, findRecipeByName, fetchListItems, addIngredientsToList, accessToken;
@@ -50,6 +51,115 @@ describe('api()', () => {
       text: () => Promise.resolve('Not found'),
     }));
     await expect(api('/missing')).rejects.toThrow('API 404: Not found');
+  });
+});
+
+describe('api() write queue', () => {
+  const fire = (n, method) => Promise.allSettled([...Array(n)].map((_, i) => api(`/items/${i}`, { method })));
+
+  it(`keeps at most ${MAX_CONCURRENT_WRITES} writes in flight (regression: QueuePool 500s)`, async () => {
+    const { fn, stats } = mockFetchConcurrency(() => jsonResponse({}));
+    const results = await fire(10, 'POST');
+    expect(results.every(r => r.status === 'fulfilled')).toBe(true);
+    expect(fn).toHaveBeenCalledTimes(10);
+    expect(stats.maxInFlight).toBe(MAX_CONCURRENT_WRITES);
+  });
+
+  it('shares the cap across write methods', async () => {
+    const { stats } = mockFetchConcurrency(() => jsonResponse({}));
+    await Promise.all(['POST', 'PUT', 'PATCH', 'DELETE', 'put'].map(method => fire(2, method)));
+    expect(stats.maxInFlight).toBe(MAX_CONCURRENT_WRITES);
+  });
+
+  it('does not queue reads', async () => {
+    const { stats } = mockFetchConcurrency(() => jsonResponse({}));
+    await fire(10, 'GET');
+    expect(stats.maxInFlight).toBe(10);
+  });
+
+  it('frees slots when writes fail', async () => {
+    mockFetchConcurrency(() => jsonResponse({ detail: 'bad' }, 400));
+    const failed = await fire(MAX_CONCURRENT_WRITES + 2, 'POST');
+    expect(failed.every(r => r.status === 'rejected')).toBe(true);
+    mockFetchConcurrency(() => jsonResponse({ id: 1 }));
+    await expect(api('/items', { method: 'POST' })).resolves.toEqual({ id: 1 });
+  });
+});
+
+describe('api() retry', () => {
+  // Responds with each status in turn; a null entry throws a network error
+  function mockSequence(...statuses) {
+    let i = 0;
+    return mockFetch(() => {
+      const status = statuses[Math.min(i++, statuses.length - 1)];
+      if (status === null) throw new TypeError('Failed to fetch');
+      return jsonResponse({ status }, status);
+    });
+  }
+
+  it.each([500, 502, 503, 504])('retries a %i and returns the later success', async (status) => {
+    const fetchFn = mockSequence(status, 201);
+    await expect(withFakeTimers(() => api('/items', { method: 'POST' }))).resolves.toEqual({ status: 201 });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries network errors', async () => {
+    const fetchFn = mockSequence(null, null, 200);
+    await expect(withFakeTimers(() => api('/foods'))).resolves.toEqual({ status: 200 });
+    expect(fetchFn).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not retry 4xx', async () => {
+    const fetchFn = mockSequence(400, 200);
+    await expect(withFakeTimers(() => api('/foods', { method: 'POST' }))).rejects.toThrow('API 400');
+    expect(fetchFn).toHaveBeenCalledOnce();
+  });
+
+  it(`gives up after ${RETRY_DELAYS_MS.length} retries`, async () => {
+    const fetchFn = mockSequence(500);
+    await expect(withFakeTimers(() => api('/items', { method: 'POST' }))).rejects.toThrow('API 500');
+    expect(fetchFn).toHaveBeenCalledTimes(RETRY_DELAYS_MS.length + 1);
+  });
+
+  it('rethrows the network error after the last retry', async () => {
+    mockSequence(null);
+    await expect(withFakeTimers(() => api('/foods'))).rejects.toThrow('Failed to fetch');
+  });
+
+  it('backs off before retrying', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchFn = mockSequence(500, 200);
+      const result = api('/foods');
+      await vi.advanceTimersByTimeAsync(RETRY_DELAYS_MS[0] * 0.7);
+      expect(fetchFn).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(RETRY_DELAYS_MS[0] * 0.6);
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      await expect(result).resolves.toEqual({ status: 200 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases the write slot during backoff', async () => {
+    vi.useFakeTimers();
+    try {
+      let failFirst = true;
+      const fetchFn = mockFetch((url) => {
+        if (url.endsWith('/flaky') && failFirst) { failFirst = false; return jsonResponse({}, 500); }
+        return jsonResponse({});
+      });
+      const flaky = api('/flaky', { method: 'POST' });
+      await vi.advanceTimersByTimeAsync(0);
+      // While /flaky waits out its backoff, a full set of other writes can still run
+      const others = [...Array(MAX_CONCURRENT_WRITES)].map((_, i) => api(`/w${i}`, { method: 'POST' }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchFn).toHaveBeenCalledTimes(1 + MAX_CONCURRENT_WRITES);
+      await vi.runAllTimersAsync();
+      await Promise.all([flaky, ...others]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -145,7 +255,7 @@ describe('findOrCreateFood()', () => {
 
   it('returns null on error', async () => {
     mockFetch(() => { throw new Error('network fail'); });
-    const result = await findOrCreateFood('anything');
+    const result = await withFakeTimers(() => findOrCreateFood('anything'));
     expect(result).toBeNull();
   });
 });
@@ -175,13 +285,7 @@ describe('addIngredientsToList()', () => {
 
   // Mock Mealie: food search finds nothing, food POST creates, item writes succeed unless failPaths match
   function mockMealie({ failPaths = [] } = {}) {
-    let inFlight = 0;
-    const stats = { maxInFlight: 0 };
-    const fetchFn = mockFetch(async (url, opts) => {
-      inFlight++;
-      stats.maxInFlight = Math.max(stats.maxInFlight, inFlight);
-      await new Promise(r => setTimeout(r, 5));
-      inFlight--;
+    const { fn: fetchFn, stats } = mockFetchConcurrency((url, opts) => {
       const path = url.split('?')[0];
       if (failPaths.some(p => path.endsWith(p) && opts?.method)) return jsonResponse({ detail: 'QueuePool' }, 500);
       if (path.endsWith('/foods') && opts?.method === 'POST') {
@@ -232,6 +336,6 @@ describe('addIngredientsToList()', () => {
 
   it('counts every item in a failed bulk request as failed', async () => {
     mockMealie({ failPaths: ['/create-bulk'] });
-    expect(await addIngredientsToList('list-1', items, existing)).toBe(3);
+    expect(await withFakeTimers(() => addIngredientsToList('list-1', items, existing))).toBe(3);
   });
 });

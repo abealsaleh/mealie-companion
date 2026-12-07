@@ -15,3 +15,29 @@ export function mockFetch(handler) {
   globalThis.fetch = fn;
   return fn;
 }
+
+// Runs fn under fake timers so api() retry backoff elapses instantly
+export async function withFakeTimers(fn) {
+  vi.useFakeTimers();
+  try {
+    const result = fn();
+    result.catch(() => {});
+    await vi.runAllTimersAsync();
+    return await result;
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+// Mock fetch that holds each response `delayMs` and tracks the most requests in flight at once
+export function mockFetchConcurrency(handler, delayMs = 5) {
+  const stats = { inFlight: 0, maxInFlight: 0 };
+  const fn = mockFetch(async (url, opts) => {
+    stats.inFlight++;
+    stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight);
+    await new Promise(r => setTimeout(r, delayMs));
+    stats.inFlight--;
+    return handler(url, opts);
+  });
+  return { fn, stats };
+}

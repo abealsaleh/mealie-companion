@@ -1,5 +1,6 @@
 import { accessToken } from './signals.js';
 import { partitionIngredientsForList, isBuyable, shoppingQty, mergeIntoItem } from './utils.js';
+import { MAX_CONCURRENT_WRITES, RETRY_STATUSES, RETRY_DELAYS_MS } from './constants.js';
 
 // Callbacks set by main.js to break circular deps
 let _tryRefresh = null;
@@ -10,8 +11,45 @@ export function setApiCallbacks({ tryRefresh, onUnauthorized }) {
   _onUnauthorized = onUnauthorized;
 }
 
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+let activeWrites = 0;
+const waitingWrites = [];
+
+// App-wide cap on in-flight writes; a finished write hands its slot straight to the next in line
+async function withWriteSlot(send) {
+  if (activeWrites < MAX_CONCURRENT_WRITES) activeWrites++;
+  else await new Promise(resolve => waitingWrites.push(resolve));
+  try {
+    return await send();
+  } finally {
+    const next = waitingWrites.shift();
+    if (next) next();
+    else activeWrites--;
+  }
+}
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const jitter = (ms) => ms * (0.75 + Math.random() * 0.5);
+
+// Retries network failures and 5xx with backoff. Writes take a queue slot per attempt,
+// so a request waiting out its backoff doesn't block others.
+async function sendWithRetry(send, method) {
+  const attempt = WRITE_METHODS.has(method) ? () => withWriteSlot(send) : send;
+  for (let i = 0; ; i++) {
+    const last = i >= RETRY_DELAYS_MS.length;
+    try {
+      const resp = await attempt();
+      if (last || !RETRY_STATUSES.has(resp.status)) return resp;
+    } catch (e) {
+      if (last) throw e;
+    }
+    await sleep(jitter(RETRY_DELAYS_MS[i]));
+  }
+}
+
 export async function api(path, opts = {}) {
-  const doFetch = () => fetch('/api' + path, {
+  const method = (opts.method || 'GET').toUpperCase();
+  const doFetch = () => sendWithRetry(() => fetch('/api' + path, {
     ...opts,
     headers: {
       'Authorization': 'Bearer ' + accessToken.value,
@@ -20,7 +58,7 @@ export async function api(path, opts = {}) {
       ...(opts.headers || {}),
     },
     body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
+  }), method);
 
   const parseResponse = async (resp) => {
     if (!resp.ok) {
