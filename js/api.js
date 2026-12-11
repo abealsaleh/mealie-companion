@@ -135,7 +135,7 @@ function itemCreateBody(listId, ing) {
   else body.note = ing.name;
   if (isBuyable(ing)) {
     body.quantity = shoppingQty(ing);
-    body.unitId = ing.unitId;
+    if (ing.unitId) body.unitId = ing.unitId;
   }
   if (ing.ingNote) body.note = ing.ingNote;
   return body;

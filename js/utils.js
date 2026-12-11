@@ -69,9 +69,10 @@ export function findMatchingItem(items, foodId) {
   return matches.find(e => !e.checked) || matches[0] || null;
 }
 
-// True when the ingredient's amount is in a unit you buy by (can, bunch, ...), not by measure
+// True when the amount is a count you buy: a bare number (2 apples) or a buy-by unit (2 cans), not a measure (500 g)
 export function isBuyable(ing) {
-  return ing.qty != null && ing.qty > 0 && !!ing.unitId && SHOPPING_UNITS.has((ing.unitName || '').toLowerCase());
+  if (ing.qty == null || ing.qty <= 0) return false;
+  return !ing.unitId || SHOPPING_UNITS.has((ing.unitName || '').toLowerCase());
 }
 
 export function shoppingQty(ing) {

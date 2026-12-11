@@ -178,9 +178,14 @@ describe('shoppingQty()', () => {
     expect(shoppingQty(makeIng({ qty: 1.5, unitId: 'u', unitName: 'Can' }))).toBe(2);
   });
 
-  it('defaults to 1 for measured units, missing units, or no amount', () => {
+  it('uses the count, rounded up, when there is no unit (regression: 2 apples added as 1)', () => {
+    expect(shoppingQty(makeIng({ qty: 2 }))).toBe(2);
+    expect(shoppingQty(makeIng({ qty: 0.5 }))).toBe(1);
+  });
+
+  it('defaults to 1 for measured units or no amount', () => {
     expect(shoppingQty(makeIng({ qty: 500, unitId: 'u', unitName: 'gram' }))).toBe(1);
-    expect(shoppingQty(makeIng({ qty: 3 }))).toBe(1);
     expect(shoppingQty(makeIng({ qty: 0, unitId: 'u', unitName: 'can' }))).toBe(1);
+    expect(shoppingQty(makeIng({ qty: null }))).toBe(1);
   });
 });

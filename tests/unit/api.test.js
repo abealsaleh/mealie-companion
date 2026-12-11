@@ -321,6 +321,14 @@ describe('addIngredientsToList()', () => {
     expect(JSON.parse(updates[0][1].body).map(b => b.id)).toEqual(['item-1']);
   });
 
+  it('sends a unitless count as the quantity, without a unit (regression: 2 apples added as 1)', async () => {
+    const { calls } = mockMealie();
+    await addIngredientsToList('list-1', [makeIng({ foodId: 'food-apple', name: 'Apple', qty: 2 })], existing);
+    const [body] = JSON.parse(calls('POST', '/households/shopping/items/create-bulk')[0][1].body);
+    expect(body.quantity).toBe(2);
+    expect(body).not.toHaveProperty('unitId');
+  });
+
   it('looks up each missing food name once, case-insensitively', async () => {
     const { calls } = mockMealie();
     await addIngredientsToList('list-1', items, existing);
